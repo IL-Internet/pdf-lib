@@ -1,24 +1,28 @@
 import pako from 'pako';
+import type { DocumentSnapshot } from '../api';
 
-import PDFHeader from 'src/core/document/PDFHeader';
-import { UnexpectedObjectTypeError } from 'src/core/errors';
-import PDFArray from 'src/core/objects/PDFArray';
-import PDFBool from 'src/core/objects/PDFBool';
-import PDFDict from 'src/core/objects/PDFDict';
-import PDFHexString from 'src/core/objects/PDFHexString';
-import PDFName from 'src/core/objects/PDFName';
-import PDFNull from 'src/core/objects/PDFNull';
-import PDFNumber from 'src/core/objects/PDFNumber';
-import PDFObject from 'src/core/objects/PDFObject';
-import PDFRawStream from 'src/core/objects/PDFRawStream';
-import PDFRef from 'src/core/objects/PDFRef';
-import PDFStream from 'src/core/objects/PDFStream';
-import PDFString from 'src/core/objects/PDFString';
-import PDFOperator from 'src/core/operators/PDFOperator';
-import Ops from 'src/core/operators/PDFOperatorNames';
-import PDFContentStream from 'src/core/structures/PDFContentStream';
-import { typedArrayFor } from 'src/utils';
-import { SimpleRNG } from 'src/utils/rng';
+import PDFHeader from './document/PDFHeader';
+import { UnexpectedObjectTypeError } from './errors';
+import PDFArray from './objects/PDFArray';
+import PDFBool from './objects/PDFBool';
+import PDFDict from './objects/PDFDict';
+import PDFHexString from './objects/PDFHexString';
+import PDFName from './objects/PDFName';
+import PDFNull from './objects/PDFNull';
+import PDFNumber from './objects/PDFNumber';
+import PDFObject from './objects/PDFObject';
+import PDFRawStream from './objects/PDFRawStream';
+import PDFRef from './objects/PDFRef';
+import PDFStream from './objects/PDFStream';
+import PDFString from './objects/PDFString';
+import PDFOperator from './operators/PDFOperator';
+import Ops from './operators/PDFOperatorNames';
+import PDFContentStream from './structures/PDFContentStream';
+import PDFSecurity from './security/PDFSecurity';
+import { typedArrayFor } from '../utils';
+import { SimpleRNG } from '../utils/rng';
+import PDFCrossRefSection from './document/PDFCrossRefSection';
+import type { Entry } from './document/PDFCrossRefSection';
 
 type LookupKey = PDFRef | PDFObject | undefined;
 
@@ -39,39 +43,84 @@ type Literal =
   | null
   | undefined;
 
+interface LiteralConfig {
+  deep?: boolean;
+  literalRef?: boolean;
+  literalStreamDict?: boolean;
+  literalString?: boolean;
+}
+
 const byAscendingObjectNumber = (
   [a]: [PDFRef, PDFObject],
   [b]: [PDFRef, PDFObject],
 ) => a.objectNumber - b.objectNumber;
 
 class PDFContext {
-  static create = () => new PDFContext();
+  isDecrypted = true;
+  static create = (withObjectVersions: boolean = false) =>
+    new PDFContext(withObjectVersions);
 
   largestObjectNumber: number;
   header: PDFHeader;
   trailerInfo: {
+    Size?: PDFNumber;
     Root?: PDFObject;
     Encrypt?: PDFObject;
     Info?: PDFObject;
     ID?: PDFObject;
   };
   rng: SimpleRNG;
+  pdfFileDetails: {
+    pdfSize: number;
+    prevStartXRef: number;
+    useObjectStreams: boolean;
+    originalBytes?: Uint8Array;
+  };
+  snapshot?: DocumentSnapshot;
+  xrefs: PDFCrossRefSection[] = [];
+  private _preserveObjectsVersions: boolean;
+  public get preserveObjectsVersions(): boolean {
+    return this._preserveObjectsVersions;
+  }
+
+  security?: PDFSecurity;
 
   private readonly indirectObjects: Map<PDFRef, PDFObject>;
+  private readonly objectsPreviousVersions: Map<PDFRef, PDFObject[]>;
 
   private pushGraphicsStateContentStreamRef?: PDFRef;
   private popGraphicsStateContentStreamRef?: PDFRef;
 
-  private constructor() {
+  private constructor(preserveObjectsVersions?: boolean) {
+    this._preserveObjectsVersions = preserveObjectsVersions
+      ? preserveObjectsVersions
+      : false;
     this.largestObjectNumber = 0;
     this.header = PDFHeader.forVersion(1, 7);
     this.trailerInfo = {};
 
     this.indirectObjects = new Map();
+    this.objectsPreviousVersions = new Map();
     this.rng = SimpleRNG.withSeed(1);
+    this.pdfFileDetails = {
+      pdfSize: 0,
+      prevStartXRef: 0,
+      useObjectStreams: false,
+    };
   }
 
   assign(ref: PDFRef, object: PDFObject): void {
+    if (this.preserveObjectsVersions) {
+      const prevOV = this.indirectObjects.get(ref);
+      if (prevOV) {
+        const prevList = this.objectsPreviousVersions.get(ref);
+        if (!prevList) {
+          this.objectsPreviousVersions.set(ref, [prevOV]);
+        } else {
+          prevList.unshift(prevOV);
+        }
+      }
+    }
     this.indirectObjects.set(ref, object);
     if (ref.objectNumber > this.largestObjectNumber) {
       this.largestObjectNumber = ref.objectNumber;
@@ -80,7 +129,9 @@ class PDFContext {
 
   nextRef(): PDFRef {
     this.largestObjectNumber += 1;
-    return PDFRef.of(this.largestObjectNumber);
+    const ref = PDFRef.of(this.largestObjectNumber);
+    if (this.snapshot) this.snapshot.markRefForSave(ref);
+    return ref;
   }
 
   register(object: PDFObject): PDFRef {
@@ -90,6 +141,19 @@ class PDFContext {
   }
 
   delete(ref: PDFRef): boolean {
+    if (this.snapshot) this.snapshot.markDeletedRef(ref);
+    if (this.preserveObjectsVersions) {
+      const object = this.indirectObjects.get(ref);
+      if (object) {
+        // check is not already deleted
+        const verlist = this.objectsPreviousVersions.get(ref);
+        if (verlist) {
+          verlist.unshift(object);
+        } else {
+          this.objectsPreviousVersions.set(ref, [object]);
+        }
+      }
+    }
     return this.indirectObjects.delete(ref);
   }
 
@@ -166,6 +230,11 @@ class PDFContext {
     throw new UnexpectedObjectTypeError(types, result);
   }
 
+  getRef(pdfObject: PDFObject | PDFRef): PDFRef | undefined {
+    if (pdfObject instanceof PDFRef) return pdfObject;
+    return this.getObjectRef(pdfObject);
+  }
+
   getObjectRef(pdfObject: PDFObject): PDFRef | undefined {
     const entries = Array.from(this.indirectObjects.entries());
     for (let idx = 0, len = entries.length; idx < len; idx++) {
@@ -202,6 +271,8 @@ class PDFContext {
       return PDFNumber.of(literal);
     } else if (typeof literal === 'boolean') {
       return literal ? PDFBool.True : PDFBool.False;
+    } else if (literal instanceof Uint8Array) {
+      return PDFHexString.fromBytes(literal);
     } else if (Array.isArray(literal)) {
       const array = PDFArray.withContext(this);
       for (let idx = 0, len = literal.length; idx < len; idx++) {
@@ -218,6 +289,68 @@ class PDFContext {
       }
       return dict;
     }
+  }
+
+  /*
+   * @param obj The input PDFObject to convert to a literal.
+   * @param cfg The configuration to be used when converting the object.
+   * @param cfg.deep Recursively call this function on all encountered PDFArray elements and PDFDict values.
+   * @param cfg.literalRef Also convert PDFRef to a (literal) object number.
+   * @param cfg.literalStreamDict Also convert PDFStream to its associated dictionary's (literal) representation.
+   * @param cfg.literalString Also convert PDFString and PDFHexString to a (literal) string value.
+   * @returns Resolves with a document loaded from the input.
+   */
+  getLiteral(obj: PDFArray, cfg?: LiteralConfig): LiteralArray;
+  getLiteral(obj: PDFBool, cfg?: LiteralConfig): boolean;
+  getLiteral(obj: PDFDict, cfg?: LiteralConfig): LiteralObject;
+  getLiteral(obj: PDFHexString, cfg?: LiteralConfig): PDFHexString | string;
+  getLiteral(obj: PDFName, cfg?: LiteralConfig): string;
+  getLiteral(obj: typeof PDFNull, cfg?: LiteralConfig): null;
+  getLiteral(obj: PDFNumber, cfg?: LiteralConfig): number;
+  getLiteral(obj: PDFRef, cfg?: LiteralConfig): PDFRef | number;
+  getLiteral(obj: PDFStream, cfg?: LiteralConfig): PDFStream | LiteralObject;
+  getLiteral(obj: PDFString, cfg?: LiteralConfig): PDFString | string;
+  getLiteral(obj: PDFObject, cfg?: LiteralConfig): PDFObject;
+  getLiteral(
+    obj: PDFObject,
+    {
+      deep = true,
+      literalRef = false,
+      literalStreamDict = false,
+      literalString = false,
+    }: LiteralConfig = {},
+  ): Literal | PDFObject {
+    const cfg = { deep, literalRef, literalStreamDict, literalString };
+    if (obj instanceof PDFArray) {
+      const lit = obj.asArray();
+      return deep ? lit.map((value) => this.getLiteral(value, cfg)) : lit;
+    } else if (obj instanceof PDFBool) {
+      return obj.asBoolean();
+    } else if (obj instanceof PDFDict) {
+      const lit: LiteralObject = {};
+      const entries = obj.entries();
+      for (let idx = 0, len = entries.length; idx < len; idx++) {
+        const [name, value] = entries[idx];
+        lit[this.getLiteral(name)] = deep ? this.getLiteral(value, cfg) : value;
+      }
+      return lit;
+    } else if (obj instanceof PDFName) {
+      return obj.decodeText();
+    } else if (obj === PDFNull) {
+      return null;
+    } else if (obj instanceof PDFNumber) {
+      return obj.asNumber();
+    } else if (obj instanceof PDFRef && literalRef) {
+      return obj.objectNumber;
+    } else if (obj instanceof PDFStream && literalStreamDict) {
+      return this.getLiteral(obj.dict, cfg);
+    } else if (
+      (obj instanceof PDFString || obj instanceof PDFHexString) &&
+      literalString
+    ) {
+      return obj.asString();
+    }
+    return obj;
   }
 
   stream(
@@ -293,6 +426,23 @@ class PDFContext {
 
   addRandomSuffix(prefix: string, suffixLength = 4): string {
     return `${prefix}-${Math.floor(this.rng.nextInt() * 10 ** suffixLength)}`;
+  }
+
+  registerObjectChange(obj: PDFObject) {
+    if (this.snapshot) this.snapshot.markObjForSave(obj);
+  }
+
+  getObjectVersions(ref: PDFRef): PDFObject[] {
+    if (!this.preserveObjectsVersions) return [];
+    const list = this.objectsPreviousVersions.get(ref);
+    if (list) return list;
+    return [];
+  }
+
+  listXrefEntries(xrefIndex: number = -1): Entry[] {
+    if (xrefIndex < 0) xrefIndex = this.xrefs.length - 1;
+    if (xrefIndex < 0 || xrefIndex >= this.xrefs.length) return [];
+    return this.xrefs[xrefIndex].listRefs();
   }
 }
 
